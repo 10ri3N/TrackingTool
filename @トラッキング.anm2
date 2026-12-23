@@ -1,0 +1,130 @@
+@トラッカー
+--information:トラッキング v1.0
+--label:トラッキング
+--require:2012300
+--select@mode:種類=1,1点（位置）=1,2点（位置・回転・拡大）=2,4点（コーナーピン）=4
+--check@run:解析,false
+--track@ref:基準フレーム,0,100000,0,1
+--group:追跡する点,true
+--track@x1:点1 X,-10000,10000,-200,0.01
+--track@y1:点1 Y,-10000,10000,-120,0.01
+--trackgroup@x1,y1:点1
+--track@x2:点2 X,-10000,10000,200,0.01
+--track@y2:点2 Y,-10000,10000,-120,0.01
+--trackgroup@x2,y2:点2
+--track@x3:点3 X,-10000,10000,200,0.01
+--track@y3:点3 Y,-10000,10000,120,0.01
+--trackgroup@x3,y3:点3
+--track@x4:点4 X,-10000,10000,-200,0.01
+--track@y4:点4 Y,-10000,10000,120,0.01
+--trackgroup@x4,y4:点4
+--group:追跡の設定,true
+--track@fw:模様の大きさ,10,400,50,1
+--track@sw:検索範囲,20,1000,140,1
+--check@inner:四角の内側だけを見る,true
+--select@chan:見る色=0,明るさ=0,赤=1,緑=2,青=3,鮮やかさ=4
+--select@adapt:模様の更新=1,しない=0,見た目が変わったら=1,毎フレーム=2
+--track@conf:信頼度の下限,0,100,75,1
+--select@fail:見失った時=2,似た所で続ける=0,止める=1,動きを予測する=2
+--group:結果の使い道,true
+--select@out:動画の補正=0,しない=0,手ブレ補正（点を留める）=1
+--track@smooth:平滑化,0,60,0,1
+--track@no:トラッカー番号,1,9,1,1
+--check@show:枠と軌跡を表示,true
+--check@info:数値を表示,false
+--hide@x2:mode==1
+--hide@y2:mode==1
+--hide@x3:mode<4
+--hide@y3:mode<4
+--hide@x4:mode<4
+--hide@y4:mode<4
+--hide@inner:mode<4
+--hide@info:show==0
+--[[pixelshader@trk_tile:
+Texture2D src : register(t0);
+SamplerState smp : register(s0);
+cbuffer c0 : register(b0) { float w, h, n, k; float3 cw; float sat; float4 t[4]; };
+float value(float2 p) {
+    float3 c = src.SampleLevel(smp, p / float2(w, h), 0).rgb;
+    float a = max(c.r, max(c.g, c.b)), b = min(c.r, min(c.g, c.b));
+    return sat > 0.5 ? a - b : dot(c, cw);
+}
+float4 trk_tile(float4 pos : SV_Position) : SV_Target {
+    int i = (int)(pos.x / n);
+    float4 q = t[i];
+    float2 g = float2(floor(pos.x) - i * n, floor(pos.y)) - (n - 1) * 0.5;
+    int m = clamp((int)ceil(k * length(q.zw) - 0.01), 1, 8);
+    float s = 0;
+    [loop] for (int y = 0; y < m; y++) [loop] for (int x = 0; x < m; x++) {
+        float2 o = (g + (float2(x, y) + 0.5) / m - 0.5) * k;
+        float2 p = q.xy + float2(q.z * o.x - q.w * o.y, q.w * o.x + q.z * o.y);
+        s += value(p + float2(-0.5, -0.5)) + value(p + float2(0.5, -0.5)) + value(p + float2(-0.5, 0.5)) + value(p + float2(0.5, 0.5));
+    }
+    float v = saturate(s / (4 * m * m)) * 255;      // 上位と下位の 8bit に分けて細かい明るさまで渡す
+    return float4(floor(v) / 255, frac(v), 0, 1);
+}
+]]
+--[[pixelshader@trk_note:
+Texture2D src : register(t0);
+Texture2D msg : register(t1);
+cbuffer c0 : register(b0) { float w, h, mw, mh; };
+float4 trk_note(float4 pos : SV_Position) : SV_Target {
+    float4 c = src.Load(int3(pos.xy, 0));
+    float2 m = pos.xy - float2(floor((w - mw) * 0.5), floor(h * 0.02));
+    if (pos.y < h * 0.04 + mh) {
+        c = float4(c.rgb * 0.35, max(c.a, 0.65));
+        if (m.x >= 0 && m.y >= 0 && m.x < mw && m.y < mh) { float4 t = msg.Load(int3(m, 0)); c = t + c * (1 - t.a); }
+    }
+    return c;
+}
+]]
+local dir = obj.getinfo("script_path")
+if not package.path:find(dir, 1, true) then package.path = dir .. "?.lua;" .. package.path end
+require("trk_host").tracker(obj, { dir = dir, mode = mode, run = run, ref = ref, fw = fw, sw = sw, chan = chan, inner = inner and mode == 4, adapt = adapt, conf = conf,
+  fail = fail, out = out, smooth = smooth, no = no, show = show, info = info })
+
+@トラッキング適用
+--information:トラッキング v1.0
+--label:トラッキング
+--require:2012300
+--track@lay:動画のレイヤー,1,1000,1,1
+--track@no:トラッカー番号,1,9,1,1
+--select@how:動かし方=0,置いた位置から追従=0,点に吸着=1,コーナーピン=2
+--track@pt:吸着する点,0,4,1,1,点の中心
+--check@pos:位置,true
+--check@rot:回転,true
+--check@zoom:拡大率,true
+--select@head:位置の基準=0,トラッカーの基準フレーム=0,このオブジェクトの先頭=1
+--check@hide:見失った間は隠す,false
+--hide@pt:how~=1
+--hide@pos:how~=0
+--hide@rot:how==2
+--hide@zoom:how==2
+--hide@head:how==2
+--[[pixelshader@trk_pin:
+Texture2D src : register(t0);
+SamplerState smp : register(s0);
+cbuffer c0 : register(b0) { float x0, y0, w, h; float4 a, b, c; };
+float4 trk_pin(float4 pos : SV_Position) : SV_Target {
+    float4 s = 0;
+    [loop] for (int j = 0; j < 4; j++) [loop] for (int i = 0; i < 4; i++) {
+        float3 p = float3(floor(pos.xy) + (float2(i, j) + 0.5) / 4 + float2(x0, y0), 1);
+        float d = dot(c.xyz, p);
+        if (d <= 0) continue;
+        float2 uv = float2(dot(a.xyz, p), dot(b.xyz, p)) / d;
+        if (all(uv >= 0) && all(uv <= 1)) s += src.SampleLevel(smp, uv, 0);
+    }
+    return s / 16;
+}
+]]
+--[[pixelshader@trk_note:
+Texture2D src : register(t0);
+Texture2D msg : register(t1);
+cbuffer c0 : register(b0) { float w, h, mw, mh; };
+float4 trk_note(float4 pos : SV_Position) : SV_Target {
+    return msg.Load(int3(pos.xy - floor((float2(w, h) - float2(mw, mh)) * 0.5), 0));
+}
+]]
+local dir = obj.getinfo("script_path")
+if not package.path:find(dir, 1, true) then package.path = dir .. "?.lua;" .. package.path end
+require("trk_host").apply(obj, { dir = dir, lay = lay, no = no, how = how, pt = pt, pos = pos, rot = rot, zoom = zoom, head = head == 1, hide = hide })
