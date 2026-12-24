@@ -236,15 +236,56 @@ local function reader(obj, file, S, chan, at)            -- core が使う fetch
     end
     return out
   end
-  return function(f, tiles, h, k)                        -- trk_tile が一度に扱えるのは 4 か所まで
-    if #tiles <= 4 then return read(f, tiles, h, k) end
+  return function(f, tiles, h, k)                        -- trk_tile が一度に扱えるのは 16 か所、横 16384 画素まで
+    local most = max(1, min(16, floor(16384 / (2 * h + 1))))
+    if #tiles <= most then return read(f, tiles, h, k) end
     local out = {}
-    for a = 1, #tiles, 4 do
-      local part = {}; for i = a, min(#tiles, a + 3) do part[#part + 1] = tiles[i] end
+    for a = 1, #tiles, most do
+      local part = {}; for i = a, min(#tiles, a + most - 1) do part[#part + 1] = tiles[i] end
       for _, v in ipairs(read(f, part, h, k)) do out[#out + 1] = v end
     end
     return out
   end
+end
+
+-- ---- 点を置いたコマを覚える。設定欄の値はスクリプトから変えられないので、「この位置の点は何コマ目に置いたか」を
+-- points.txt に残す。位置から引くので、元に戻す・複製・開き直しの後も合う
+local placed, order, before = nil, {}, {}                -- placed[点の位置]=コマ、order=古い順、before[効果]=前に見た位置
+local function points_file(dir) return dir .. "points.txt" end
+local function put_place(key, f, drop)
+  for i = #order, 1, -1 do if order[i] == key or order[i] == drop then table.remove(order, i) end end
+  if drop and drop ~= key then placed[drop] = nil end
+  order[#order + 1] = key; placed[key] = f
+  while #order > 500 do placed[table.remove(order, 1)] = nil end
+end
+local function placed_frame(obj, P, file)                -- 基準のコマと、点を置いたコマが分かっているか
+  if not P.auto then return P.ref, true end
+  if not placed then
+    placed = {}
+    for k, f in (readall(points_file(P.dir)) or ""):gmatch("(%x+) (%d+)") do put_place(k, tonumber(f)) end
+  end
+  local moving, v = false, { file, P.mode }              -- moving = 中間点ごとに違う位置がある
+  for i = 1, P.mode do
+    for _, c in ipairs({ "track.x", "track.y" }) do
+      local a = tonumber(obj.getvalue(c .. i, 0, 0)) or 0
+      v[#v + 1] = ("%.3f"):format(a)
+      for s = 1, (obj.getoption("section_num") or 1) - 1 do
+        if abs((tonumber(obj.getvalue(c .. i, 0, s)) or a) - a) > 0.005 then moving = true end
+      end
+    end
+  end
+  local key, id = hash(table.concat(v, "|")), tostring(obj.effect_id)
+  local b = before[id]
+  if b and b.key ~= key and not placed[key] and not obj.getinfo("saving") and obj.getoption("gui") then
+    -- 解析中や中間点での手直しは、基準のコマを変えない
+    local f = (P.run or moving) and (placed[b.key] or P.ref) or max(0, min(max(1, obj.totalframe) - 1, obj.frame))
+    local t = k32.GetTickCount()
+    put_place(key, f, b.time and placed[b.key] == f and (t - b.time) % 4294967296 < 1000 and b.key or nil)   -- ドラッグの途中の位置は残さない
+    local o = {}; for i, k in ipairs(order) do o[i] = k .. " " .. placed[k] end
+    writeall(points_file(P.dir), table.concat(o, "\n"))
+    before[id] = { key = key, time = t }
+  elseif not b or b.key ~= key then before[id] = { key = key } end
+  return placed[key] or P.ref, placed[key] ~= nil
 end
 
 -- 追跡する点と、中間点で手直しした位置
@@ -259,11 +300,12 @@ local function gather(obj, P)
   end
   local ref = max(0, min(n - 1, P.ref))
   local base = pts(0)
-  local keys, last = { { f = ref, p = base } }, base
+  local keys, last, marks = { { f = ref, p = base } }, base, { [ref] = true }   -- marks = 点を置いてよいコマ (基準と中間点)
   for s = 1, (obj.getoption("section_num") or 1) - 1 do
     local p, same = pts(s), true
     for i = 1, #p do if abs(p[i][1] - last[i][1]) > 0.005 or abs(p[i][2] - last[i][2]) > 0.005 then same = false end end
     local t = tonumber(obj.getvalue("time", 0, s))
+    if t then marks[max(0, min(n - 1, floor(t * obj.framerate + 0.5)))] = true end
     if not same and t then
       local f = max(0, min(n - 1, floor(t * obj.framerate + 0.5)))
       if f ~= ref then keys[#keys + 1] = { f = f, p = p } end
@@ -271,7 +313,7 @@ local function gather(obj, P)
     end
   end
   table.sort(keys, function(a, b) return a.f < b.f end)
-  return keys, n, ref
+  return keys, n, ref, marks
 end
 
 local function slot(scene, layer, start, no) return ("trk_%d_%d_%d_%s"):format(scene or 0, layer, start, no) end
@@ -380,12 +422,12 @@ local function analyze(obj, P, key, keys, n, file, S, who, base)
         if not q.fin and next_frame(q) == f then q.fin = core.advance(q, q.fetch); q.moved = true; if q.fin then left = left - 1 end end
       end
     end
-    -- 最初の 1 コマには、離れた位置へ飛ぶ時間が含まれる (4K では 1 秒近い)。それで切り上げると 1 コマごとに
-    -- 飛び直すことになるので、飛んだ時間が長いほど、続けて多く進める (最長 3 秒)。操作されたら 0.3 秒で切り上げる
+    -- 描画のたびに、離れた位置へ飛ぶ時間と描き直す時間がかかる (4K では合わせて 1 秒近い)。
+    -- 細切れにすると遅いので、3 秒続けて進める。操作されたら 0.3 秒で切り上げる
     local tick = k32.GetTickCount()
     if left > 0 then step() end
     local t1 = obj.getinfo("clock")
-    local short, long = t0 + 0.3, t1 + max(0.3, min(3, (t1 - t0) * 4))
+    local short, long = t0 + 0.3, t1 + 3
     while left > 0 do
       local t = obj.getinfo("clock")
       if saving then if J.fin then break end
@@ -433,7 +475,8 @@ end
 function H.tracker(obj, P)
   local file = obj.getvalue(SRC, "ファイル")
   if not file or file == "" then return note(obj, "トラッカーは動画ファイルのオブジェクトに直接かけてください") end
-  local keys, n, ref = gather(obj, P)
+  local known; P.ref, known = placed_frame(obj, P, file)
+  local keys, n, ref, marks = gather(obj, P)
   local S = source_time(obj)
   local no, total = numbering(obj, P.no)
   global[slot(obj.scene_id, obj.effect_layer, obj.frame_s, "n")] = total
@@ -444,7 +487,7 @@ function H.tracker(obj, P)
   if P.run then
     local sz = size_of(file)
     if not sz then return note(obj, "素材の動画が見つかりません") end
-    local id = { "v4", file, sz, obj.w, obj.h, ("%.6f"):format(obj.framerate), n, P.fw, P.sw, P.chan, P.adapt, P.conf, P.fail, tostring(P.inner) }
+    local id = { "v5", file, sz, obj.w, obj.h, ("%.6f"):format(obj.framerate), n, P.fw, P.sw, P.chan, P.adapt, P.conf, P.fail, tostring(P.inner) }
     for i = 0, 8 do id[#id + 1] = ("%.5f"):format(S((n - 1) * i / 8 / obj.framerate)) end
     for _, k in ipairs(keys) do id[#id + 1] = k.f; for _, q in ipairs(k.p) do id[#id + 1] = ("%.3f,%.3f"):format(q[1], q[2]) end end
     key = hash(table.concat(id, "|"))
@@ -499,6 +542,10 @@ function H.tracker(obj, P)
     local x, y = core.map(m, 0, 0)
     obj.ox, obj.oy, obj.rz = obj.ox + x, obj.oy + y, obj.rz + m.r
     obj.sx, obj.sy = obj.sx * m.s, obj.sy * m.s
+  elseif gui and P.show and not P.run and not marks[f] then   -- 別のコマで点を置くと、基準のコマでの位置として扱われて大きくずれる
+    note(obj, not P.auto and ("「基準フレーム」が %d です。ここで点を置くなら %d に変えてください"):format(ref, f)
+      or known and ("点はフレーム %d に置いてあります。ここで動かすと、このコマが基準になります"):format(ref)
+      or "ここで点を置くと、このコマが基準になります")
   elseif gui and P.show and P.info then
     local s = ("フレーム %d / 基準 %d"):format(f, ref)
     if R then for i, q in ipairs(R[f]) do s = s .. ("   点%d %.1f, %.1f (%d%%)"):format(i, q[1], q[2], floor(q[3] * 100 + 0.5)) .. (q[4] > 0 and " 見失い" or "") end end

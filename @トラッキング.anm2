@@ -1,9 +1,10 @@
 @トラッカー
---information:トラッキング v1.3
+--information:トラッキング v1.4
 --label:トラッキング
 --require:2012300
 --select@mode:種類=1,1点（位置）=1,2点（位置・回転・拡大）=2,4点（コーナーピン）=4
 --check@run:解析,false
+--check@auto:点を置いたコマを基準にする,true
 --track@ref:基準フレーム,0,100000,0,1
 --group:追跡する点,true
 --track@x1:点1 X,-10000,10000,-200,0.01
@@ -32,6 +33,7 @@
 --track@no:トラッカー番号,0,40,0,1,自動
 --check@show:枠と軌跡を表示,true
 --check@info:数値を表示,false
+--hide@ref:auto==1
 --hide@x2:mode==1
 --hide@y2:mode==1
 --hide@x3:mode<4
@@ -43,7 +45,7 @@
 --[[pixelshader@trk_tile:
 Texture2D src : register(t0);
 SamplerState smp : register(s0);
-cbuffer c0 : register(b0) { float w, h, n, k; float3 cw; float sat; float4 t[4]; };
+cbuffer c0 : register(b0) { float w, h, n, k; float3 cw; float sat; float4 t[16]; };
 float value(float2 p) {
     float3 c = src.SampleLevel(smp, p / float2(w, h), 0).rgb;
     float a = max(c.r, max(c.g, c.b)), b = min(c.r, min(c.g, c.b));
@@ -80,11 +82,11 @@ float4 trk_note(float4 pos : SV_Position) : SV_Target {
 ]]
 local dir = obj.getinfo("script_path")
 if not package.path:find(dir, 1, true) then package.path = dir .. "?.lua;" .. package.path end
-require("trk_host").tracker(obj, { dir = dir, mode = mode, run = run, ref = ref, fw = fw, sw = sw, chan = chan, inner = inner and mode == 4, adapt = adapt, conf = conf,
+require("trk_host").tracker(obj, { dir = dir, mode = mode, run = run, ref = ref, auto = auto, fw = fw, sw = sw, chan = chan, inner = inner and mode == 4, adapt = adapt, conf = conf,
   fail = fail, out = out, smooth = smooth, no = no, show = show, info = info })
 
 @トラッキング適用
---information:トラッキング v1.3
+--information:トラッキング v1.4
 --label:トラッキング
 --require:2012300
 --track@lay:動画のレイヤー,1,1000,1,1

@@ -20,13 +20,13 @@ local obj; obj = base({ w = W, h = H, framerate = 30, totalframe = N, totaltime 
     local k = a:match("^track%.(.+)"); if k then return track[k] end
     return ({ layer1 = true, ["layer1.frame_s"] = 0, ["layer1.x"] = 100, ["layer1.y"] = -50, ["layer1.zoom"] = 50, ["layer1.rz"] = 0 })[a]
   end,
-  load = function(k, file, t) if k == "movie" then local f = floor(t * 30 + .5); if SLOW then if f == buf.object + 1 or f == buf.object then clock = clock + .03 else clock = clock + .9; seeks = seeks + 1 end end; buf.object = f end end,
+  load = function(k, file, t) if k == "text" then TEXT = file end; if k == "movie" then local f = floor(t * 30 + .5); if SLOW then if f == buf.object + 1 or f == buf.object then clock = clock + .03 else clock = clock + .9; seeks = seeks + 1 end end; buf.object = f end end,
   copybuffer = function(d, s) buf[d] = buf[s] end, clearbuffer = function(n, w, h) if n == "cache:trk_t" then tw, th = w, h elseif n == "object" then obj.w, obj.h = w, h end end,
   setfont = function() end, setanchor = function() anchors = anchors + 1 return 1 end,
   pixelshader = function(name, target, res, c)
     shaders[#shaders + 1] = { name, c }
     if name ~= "trk_tile" then return end
-    assert(#c <= 24, "trk_tile は 4 か所まで")            -- 本物のシェーダーの t[4] と同じ上限
+    assert(#c <= 72 and tw <= 16384, "trk_tile は 16 か所まで") -- 本物のシェーダーの t[16] と同じ上限
     local f = buf.object; if not frames[f] then fh:seek("set", f * W * H); frames[f] = fh:read(W * H) end
     local px, n, k = ffi.cast("const uint8_t*", frames[f]), c[3], c[4]; tile = ffi.new("uint8_t[?]", tw * th * 4)
     local function at(x, y) x = math.max(0, math.min(W - 1.001, x - .5)); y = math.max(0, math.min(H - 1.001, y - .5)); local i, j = floor(x), floor(y); local u, v, o = x - i, y - j, j * W + i
@@ -117,6 +117,27 @@ local function many(name, change, same, two, conf, auto)
   obj.effect_id, obj.effect_layer, P.mode, SLOW, track.x1, track.y1 = nil, 1, 4, false, nil, nil
 end
 many("4 trackers", false, false, false, 73)
+do -- 解析前に、基準と違うコマを見ている時だけ案内を出す
+  local r, o, s, f, i = P.run, P.out, P.show, P.ref, P.info; P.run, P.out, P.show, P.info = false, 0, true, false
+  local function say(ref, frame) TEXT = nil; P.ref = ref; base(obj); obj.w, obj.h, obj.frame = W, H, frame; host.tracker(obj, P); return TEXT end
+  local a, b, c = say(0, 30), say(30, 30), say(30, 0)
+  local ok = a and a:find("0 です", 1, true) and a:find("30 に", 1, true) and not b and c and c:find("0 に", 1, true)
+  print((ok and "OK " or "NG ") .. " 基準フレームの案内"); if not ok then FAILED = true end
+  -- 自動: 点を動かしたコマが基準になり、読み直した後も残ること
+  io.open(dir .. "points.txt", "wb"):close()
+  local frames, x, y, T, id = {}, track.x1, track.y1, host, obj.effect_id
+  obj.effect_id = 900
+  local function at(h, frame, dx, run) track.x1, track.y1 = (x or 0) + dx, y or 0; P.ref, P.auto, P.run = 0, true, run or false; base(obj); obj.w, obj.h, obj.frame = W, H, frame; TEXT = nil; h.tracker(obj, P); return P.ref end
+  local got = { at(host, 10, 0), at(host, 40, 5), at(host, 41, 6), at(host, 70, 6), at(host, 0, 0), at(host, 3, 6) }   -- 最初 / 動かす / 続けて動かす / 見るだけ / 元に戻す / やり直す
+  local want = { 0, 40, 41, 41, 0, 41 }
+  package.loaded.trk_host = nil; local h2 = require("trk_host"); obj.effect_id = 901
+  got[7] = at(h2, 5, 6); want[7] = 41                    -- 開き直した後
+  saving = true; got[8] = at(h2, 9, 20); want[8] = 0; saving = false   -- 書き出し中は覚えない
+  ok = true; for k = 1, 8 do if got[k] == (k == 5 and got[k] or want[k]) then else ok = false end end
+  print((ok and "OK " or "NG ") .. " 点を置いたコマを基準にする " .. table.concat(got, " ")); if not ok then FAILED = true end
+  package.loaded.trk_host = T; track.x1, track.y1, obj.effect_id = x, y, id; io.open(dir .. "points.txt", "wb"):close()
+  P.run, P.out, P.show, P.ref, P.info, P.auto = r, o, s, f, i, false
+end
 many("4 trackers, one moved", true, false, false, 72)
 many("4 trackers, same number", false, true, false, 71)
 many("2 objects", false, false, true, 70)
