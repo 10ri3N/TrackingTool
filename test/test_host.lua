@@ -6,6 +6,7 @@ local fh = assert(io.open(T .. "gray.raw", "rb"))
 local truth = {}; do local s = io.open(T .. "truth.json"):read("*a"); local v = {}; for q in s:gmatch("[%-%d%.e]+") do v[#v + 1] = tonumber(q) end
   for f = 0, N - 1 do truth[f] = {}; for i = 0, 3 do truth[f][i + 1] = { v[f * 8 + i * 2 + 1], v[f * 8 + i * 2 + 2] } end end end
 local clock, frames, posts = 0, {}, 0
+local SLOW, loads, seeks = false, 0, 0                -- SLOW=離れたコマへ飛ぶのに 0.9 秒かかる重い動画
 global = {}
 local buf, tile, tw, th, anchors, shaders = {}, nil, 0, 0, 0, {}
 local V = { ["動画ファイル"] = { ["ファイル"] = DATA .. "test.mp4", ["再生速度"] = 100 } }
@@ -19,7 +20,7 @@ local obj; obj = base({ w = W, h = H, framerate = 30, totalframe = N, totaltime 
     local k = a:match("^track%.(.+)"); if k then return track[k] end
     return ({ layer1 = true, ["layer1.frame_s"] = 0, ["layer1.x"] = 100, ["layer1.y"] = -50, ["layer1.zoom"] = 50, ["layer1.rz"] = 0 })[a]
   end,
-  load = function(k, file, t) if k == "movie" then buf.object = floor(t * 30 + .5) end end,
+  load = function(k, file, t) if k == "movie" then local f = floor(t * 30 + .5); if SLOW then if f == buf.object + 1 or f == buf.object then clock = clock + .03 else clock = clock + .9; seeks = seeks + 1 end end; buf.object = f end end,
   copybuffer = function(d, s) buf[d] = buf[s] end, clearbuffer = function(n, w, h) if n == "cache:trk_t" then tw, th = w, h elseif n == "object" then obj.w, obj.h = w, h end end,
   setfont = function() end, setanchor = function() anchors = anchors + 1 return 1 end,
   pixelshader = function(name, target, res, c)
@@ -66,5 +67,6 @@ near((c[5] * ex + c[6] * ey + c[7]) / w, 1, .02, "pin u"); near((c[9] * ex + c[1
 P.out = 1; base(obj); obj.w, obj.h, obj.frame = W, H, 70; host.tracker(obj, P); local px, py = core.map({ x = obj.ox, y = obj.oy, r = obj.rz, s = obj.sx }, truth[70][1][1], truth[70][1][2]); 
 -- 四角は台形にもゆがむので、正解の点から求めた回転・拡大・移動だけを打ち消した位置と比べる
 ex, ey = core.map(core.invert(core.motion(truth[0], truth[70], true, true)), truth[70][1][1], truth[70][1][2]); near(px, ex, 1.5, "stabilize x"); near(py, ey, 1.5, "stabilize y")
-saving = true; P.out = 0; check("corners from last frame (export)", truth[89], 89, 1.5)
+P.out = 0; SLOW = true; clock, seeks = 0, 0; P.conf = 74; check("heavy video", truth[0], 0, 1.5); print(("%s heavy video: %.0f s, %d seeks"):format(seeks < 30 and "OK " or "NG ", clock, seeks)); if seeks >= 30 then FAILED = true end; SLOW = false; P.conf = 75
+saving = true; check("corners from last frame (export)", truth[89], 89, 1.5)
 if FAILED then error("NG") end

@@ -1,6 +1,6 @@
 """配布用 zip を 配布 フォルダに作る: python build_release.py"""
 import pathlib, zipfile
-VER = "1.1"
+VER = "1.2"
 here = pathlib.Path(__file__).resolve().parent
 assert f"トラッキング v{VER}" in (here / "@トラッキング.anm2").read_text("utf-8"), "anm2 の版が違う"
 text = (here / "配布用_はじめにお読みください.txt").read_text("utf-8")

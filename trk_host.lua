@@ -314,7 +314,12 @@ local function analyze(obj, P, key, keys, n, file, S)
   if drawing then k32.SetEvent(drawing) end
   local ok, err = pcall(function()
     local fetch = reader(obj, file, S, P.chan)
-    repeat fin = core.advance(J, fetch) until fin or (not saving and obj.getinfo("clock") - t0 > 0.3)
+    -- 最初の 1 コマには、離れた位置へ飛ぶ時間が含まれる (4K では 1 秒近い)。それで切り上げると 1 コマごとに
+    -- 飛び直すことになるので、飛ぶのに掛かった時間と同じくらいは続けて進める
+    fin = core.advance(J, fetch)
+    local t1 = obj.getinfo("clock")
+    local stop = max(t0 + 0.3, t1 + min(1.2, t1 - t0 > 0.1 and t1 - t0 or 0))
+    while not fin and (saving or obj.getinfo("clock") < stop) do fin = core.advance(J, fetch) end
   end)
   obj.load("movie", file, S(obj.frame / obj.framerate))
   if drawing then k32.ResetEvent(drawing) end
