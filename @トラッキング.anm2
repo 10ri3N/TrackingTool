@@ -1,5 +1,5 @@
 @トラッカー
---information:トラッキング v1.0
+--information:トラッキング v1.1
 --label:トラッキング
 --require:2012300
 --select@mode:種類=1,1点（位置）=1,2点（位置・回転・拡大）=2,4点（コーナーピン）=4
@@ -84,7 +84,7 @@ require("trk_host").tracker(obj, { dir = dir, mode = mode, run = run, ref = ref,
   fail = fail, out = out, smooth = smooth, no = no, show = show, info = info })
 
 @トラッキング適用
---information:トラッキング v1.0
+--information:トラッキング v1.1
 --label:トラッキング
 --require:2012300
 --track@lay:動画のレイヤー,1,1000,1,1

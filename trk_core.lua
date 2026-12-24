@@ -233,6 +233,21 @@ local function wide_search(W, a, h, k, opt, cx, cy, rad)
   return out
 end
 
+-- 動きの続きの位置のすぐ近くだけを見る。はっきり合う山があればその位置。無ければ nil (全体を探す)
+local function nearby(P, p, a)
+  local c, s, k = math.cos(p.r), math.sin(p.r), P.ck * p.s
+  local lim = P.cs - P.cr - 3
+  local ox, oy = floor((c * p.vx + s * p.vy) / k + 0.5), floor((c * p.vy - s * p.vx) / k + 0.5)
+  if abs(ox) > lim or abs(oy) > lim then return nil end
+  local T, b, bx, by = p.T, -9, 0, 0
+  for y = -3, 3 do for x = -3, 3 do
+    local v = ncc(T.c, T.wc, T.sc, P.cr, a, P.cs, ox + x, oy + y)
+    if v > b then b, bx, by = v, x, y end
+  end end
+  if b < 0.95 or abs(bx) == 3 or abs(by) == 3 then return nil end
+  return ox + bx, oy + by
+end
+
 -- 1 コマ進める。st=各点の状態、f=今のコマ。結果は st の x, y, score, flag (0=追えた 1=予測 2=停止)
 function C.step(P, fetch, st, f, opt)
   local pre = tiles(st)
@@ -241,7 +256,9 @@ function C.step(P, fetch, st, f, opt)
   for i, p in ipairs(st) do
     if p.flag == 2 then mid[i] = { p.x, p.y, 0, 1 }
     else
-      local x, y, v = search(p.T.c, p.T.wc, p.T.sc, P.cr, co[i], P.cs, P.cs - P.cr, 0.03)
+      local x, y
+      if p.flag == 0 then x, y = nearby(P, p, co[i]) end
+      if not x then x, y = search(p.T.c, p.T.wc, p.T.sc, P.cr, co[i], P.cs, P.cs - P.cr, 0.03) end
       local mx, my = move(pre[i], x, y, P.ck)
       mid[i] = { mx, my, p.r, p.s }
     end
@@ -256,7 +273,7 @@ function C.step(P, fetch, st, f, opt)
   end
   for i, p in ipairs(st) do if p.flag ~= 2 then good[i] = finish(i, mid[i], fi[i]) end end
   for i, p in ipairs(st) do                              -- 見つからない時は、動きの続きの位置でもう一度探す
-    if p.flag ~= 2 and good[i].v < opt.conf and (abs(p.vx) + abs(p.vy)) > P.ck then
+    if p.flag == 0 and good[i].v < opt.conf and (abs(p.vx) + abs(p.vy)) > P.ck then
       local m = { p.x + p.vx, p.y + p.vy, p.r, p.s }
       local x, y = search(p.T.c, p.T.wc, p.T.sc, P.cr, fetch(f, { m }, P.cs, P.ck)[1], P.cs, P.cs - P.cr, 0.03)
       m[1], m[2] = move(m, x, y, P.ck)
@@ -346,7 +363,9 @@ function C.step(P, fetch, st, f, opt)
         return not seen and g.v >= alone
       end
       local a, best, who = fetch(f, { { 0, 0, 0, 1 } }, h, k)[1], nil, nil
-      for i, p in ipairs(st) do if p.flag == 1 then
+      -- 3 点以上を全部見失っている時は、半分ずつ交代で探す (1 点見つかれば、残りは次のコマで近くから見つかる)
+      local half = #from == 0 and #st > 2
+      for i, p in ipairs(st) do if p.flag == 1 and not (half and (i + f) % 2 == 1) then
         -- 一部の点が追えていれば、予測した位置の近くだけを探す
         local c = wide_search(p.W, a, h, k, opt, p.x, p.y, #from > 0 and P.sw * 1.5 or nil)
         local r = {}
@@ -474,9 +493,12 @@ function C.dump(J)
   local o = { ("J %d %d %d %d"):format(J.si, J.done, J.f or 0, J.flat or 0) }
   for i, p in ipairs(J.st or {}) do o[#o + 1] = ("S %.17g %.17g %.17g %.17g %d %.17g %.17g %d %.6f %.17g %.17g"):format(p.x, p.y, p.vx, p.vy, p.tf, p.tx, p.ty, p.flag, p.score, p.r, p.s) .. (p.e and (" %.17g %.17g %.17g %.17g"):format(p.e[1], p.e[2], p.e[3], p.e[4]) or "") end
   for i = 1, #J.seg do for d, r in ipairs(J.out[i]) do
-    local l = { "O", i }
-    for _, q in ipairs(r) do l[#l + 1] = ("%.4f %.4f %.4f %d"):format(q[1], q[2], q[3], q[4]) end
-    o[#o + 1] = table.concat(l, " ")
+    if not r.line then                                   -- 一度作った行は使い回す (長い動画で遅くならないように)
+      local l = { "O", i }
+      for _, q in ipairs(r) do l[#l + 1] = ("%.4f %.4f %.4f %d"):format(q[1], q[2], q[3], q[4]) end
+      r.line = table.concat(l, " ")
+    end
+    o[#o + 1] = r.line
   end end
   o[#o + 1] = "E"
   return table.concat(o, "\n")
