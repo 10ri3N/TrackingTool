@@ -178,6 +178,10 @@ local function relearn(P, fetch, st, which)              -- which の点の模�
       local pos = { { p.tx, p.ty, 0, 1 } }
       p.T = learn(P, fetch(p.tf, pos, P.cs, P.ck)[1], fetch(p.tf, pos, P.fs, P.fk)[1], p.e)
     end
+    if not p.T0 then                                     -- 最初に覚えた模様。覚え直した後のずれを直すために、ずっと持っておく
+      if p.tf == p.f0 then p.T0 = p.T
+      else local pos = { { p.x0, p.y0, 0, 1 } }; p.T0 = learn(P, fetch(p.f0, pos, P.cs, P.ck)[1], fetch(p.f0, pos, P.fs, P.fk)[1], p.e0) end
+    end
   end
 end
 
@@ -264,8 +268,8 @@ function C.step(P, fetch, st, f, opt)
     end
   end
   local fi = fetch(f, mid, P.fs, P.fk)
-  local function finish(i, m, a)
-    local T = st[i].T
+  local function finish(i, m, a, T)
+    T = T or st[i].T
     local x, y = search(T.f, T.wf, T.sf, P.fr, a, P.fs, P.fd, 0)
     local v, g, z; x, y, v, g, z = refine(T, a, P.fs, P.fr, x, y, opt.turn ~= false)
     x, y = move(m, x, y, P.fk)
@@ -319,6 +323,16 @@ function C.step(P, fetch, st, f, opt)
         if ok then p.r, p.s = g.r, max(0.2, min(5, g.s)) end
         -- 見た目が変わってきたら今の模様を覚え直す。変わらない間は最初の模様と比べ続けるので、ずれが積もらない
         if ok and whole and (opt.adapt == 2 or (opt.adapt == 1 and g.v < opt.conf + (1 - opt.conf) * 0.6)) then
+          -- 覚え直すたびに少しずつ滑るので、先に最初の模様と見比べて位置を直す
+          local ar, as = p.ar + p.r, p.as * p.s
+          if p.tf ~= p.f0 then
+            local t = { p.x, p.y, ar, as }
+            local o = finish(i, t, fetch(f, { t }, P.fs, P.fk)[1], p.T0)
+            if o.v >= opt.conf and sqrt((o.x - p.x) ^ 2 + (o.y - p.y) ^ 2) <= P.fw / 5 and inside(opt, o.x, o.y, 0) then
+              p.x, p.y, ar, as = o.x, o.y, o.r, max(0.2, min(5, o.s))
+            end
+          end
+          p.ar, p.as = ar, as
           p.tf, p.tx, p.ty, p.r, p.s, p.W = f, p.x, p.y, 0, 1, nil; again[i] = true; any = true
         end
       elseif opt.fail == 1 then p.flag = 2
@@ -363,9 +377,9 @@ function C.step(P, fetch, st, f, opt)
         return not seen and g.v >= alone
       end
       local a, best, who = fetch(f, { { 0, 0, 0, 1 } }, h, k)[1], nil, nil
-      -- 3 点以上を全部見失っている時は、半分ずつ交代で探す (1 点見つかれば、残りは次のコマで近くから見つかる)
-      local half = #from == 0 and #st > 2
-      for i, p in ipairs(st) do if p.flag == 1 and not (half and (i + f) % 2 == 1) then
+      -- 3 点以上を全部見失っている時は、2 点ずつ交代で探す (1 点見つかれば、残りは次のコマで近くから見つかる)
+      local half = #from == 0 and #st > 2 and ceil(#st / 2)
+      for i, p in ipairs(st) do if p.flag == 1 and not (half and (i + f) % half ~= 0) then
         -- 一部の点が追えていれば、予測した位置の近くだけを探す
         local c = wide_search(p.W, a, h, k, opt, p.x, p.y, #from > 0 and P.sw * 1.5 or nil)
         local r = {}
@@ -402,10 +416,126 @@ end
 
 local function init(P, fetch, key, opt)
   local st = {}
-  for i, q in ipairs(key.p) do st[i] = { x = q[1], y = q[2], vx = 0, vy = 0, r = 0, s = 1, tf = key.f, tx = q[1], ty = q[2], flag = 0, score = 1 } end
-  if opt.inner then for i, p in ipairs(st) do p.e = edges(st, i) end end
-  relearn(P, fetch, st, { true, true, true, true })
+  for i, q in ipairs(key.p) do st[i] = { x = q[1], y = q[2], vx = 0, vy = 0, r = 0, s = 1, tf = key.f, tx = q[1], ty = q[2], flag = 0, score = 1,
+    f0 = key.f, x0 = q[1], y0 = q[2], ar = 0, as = 1 } end
+  if opt.inner then for i, p in ipairs(st) do p.e = edges(st, i); p.e0 = p.e end end
+  local all = {}; for i = 1, #st do all[i] = true end
+  relearn(P, fetch, st, all)
   return st
+end
+
+-- ---- 4 点の時: 四角の内側の模様を何か所も追い、面全体の動き (射影) から角の位置を決める
+local function solve8(A)                                 -- 8 元の連立方程式 (9 列目が右辺)
+  for i = 1, 8 do
+    local b = i; for j = i + 1, 8 do if abs(A[j][i]) > abs(A[b][i]) then b = j end end
+    A[i], A[b] = A[b], A[i]
+    local d = A[i][i]; if abs(d) < 1e-10 then return nil end
+    for j = i + 1, 8 do local q = A[j][i] / d; if q ~= 0 then for k = i, 9 do A[j][k] = A[j][k] - q * A[i][k] end end end
+  end
+  local h = {}
+  for i = 8, 1, -1 do local v = A[i][9]; for k = i + 1, 8 do v = v - A[i][k] * h[k] end; h[i] = v / A[i][i] end
+  return h
+end
+local function homography(L, sc)                         -- L={{x,y,u,v},..} の最小二乗。sc=座標を 1 前後にそろえる値
+  local A = {}; for i = 1, 8 do A[i] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 } end
+  local function add(a) for i = 1, 8 do if a[i] ~= 0 then for j = 1, 9 do A[i][j] = A[i][j] + a[i] * a[j] end end end end
+  for _, q in ipairs(L) do
+    local x, y, u, v = q[1] / sc, q[2] / sc, q[3] / sc, q[4] / sc
+    add({ x, y, 1, 0, 0, 0, -u * x, -u * y, u }); add({ 0, 0, 0, x, y, 1, -v * x, -v * y, v })
+  end
+  local h = solve8(A); if h then h.sc = sc end
+  return h
+end
+local function project(h, x, y)
+  x, y = x / h.sc, y / h.sc
+  local w = h[7] * x + h[8] * y + 1; if w < 0.05 then return 1e9, 1e9 end
+  return (h[1] * x + h[2] * y + h[3]) / w * h.sc, (h[4] * x + h[5] * y + h[6]) / w * h.sc
+end
+
+local function plane_init(J, fetch, key)                 -- 追いやすい所を、四角の中からまんべんなく選ぶ
+  local q, opt = key.p, J.opt
+  if not (opt.inner and opt.w and opt.fail == 2 and #q == 4) then return nil end
+  local h = homography({ { 0, 0, q[1][1], q[1][2] }, { 1, 0, q[2][1], q[2][2] }, { 1, 1, q[3][1], q[3][2] }, { 0, 1, q[4][1], q[4][2] } }, 1)
+  if not h or not C.unproject(q) then return nil end
+  local side = 1e9
+  for i = 1, 4 do local a, b = q[i], q[i % 4 + 1]; side = min(side, sqrt((a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2)) end
+  local fw = min(J.P.fw, side / 4); if fw < 14 then return nil end
+  local P, pos = C.plan(fw, max(fw + 4, J.P.sw - J.P.fw + fw)), {}
+  for j = 0, 11 do for i = 0, 11 do
+    local u, v = (i + .5) / 12, (j + .5) / 12; local x, y = project(h, u, v)
+    if inside(opt, x, y, fw * .6) then pos[#pos + 1] = { x, y, 0, 1, cell = floor(u * 4) + 4 * floor(v * 4) } end
+  end end
+  local best = {}
+  for a = 1, #pos, 24 do
+    local t = {}; for i = a, min(#pos, a + 23) do t[#t + 1] = pos[i] end
+    local co, fi = fetch(key.f, t, P.cs, P.ck), fetch(key.f, t, P.fs, P.fk)
+    for i, m in ipairs(t) do
+      local T = learn(P, co[i], fi[i])
+      if T.good then
+        local x, y, z = T.H[1][1], T.H[2][2], T.H[1][2]
+        local v = ((x + y) / 2 - sqrt((x - y) ^ 2 / 4 + z * z)) * T.contrast ^ 2   -- 縦にも横にも位置が決まる強さ
+        local b = best[m.cell]; if not b or v > b.v then best[m.cell] = { v = v, x = m[1], y = m[2] } end
+      end
+    end
+  end
+  local top, L = 0, {}
+  for _, b in pairs(best) do top = max(top, b.v) end
+  for c = 0, 15 do local b = best[c]; if b and b.v > top * 1e-3 then L[#L + 1] = { b.x, b.y } end end
+  if #L < 8 then return nil end                          -- 無地の面などは、これまで通り角だけを追う
+  local o = {}; for k, v in pairs(opt) do o[k] = v end; o.inner = false
+  return { P = P, opt = o, st = init(P, fetch, { f = key.f, p = L }, o) }
+end
+
+local function plane_step(J, fetch, f, key)              -- 角の位置を求める。面の動きがはっきりしない間は、見つかった点と一緒に動かす
+  local pl, tol = J.plane, max(1.5, J.P.fw / 25)
+  local st, old = pl.st, {}
+  for i, p in ipairs(st) do old[i] = { p.x, p.y } end
+  C.step(pl.P, fetch, st, f, pl.opt)
+  local L, seed = {}, f * 7919 + 17
+  for i, p in ipairs(st) do if p.flag == 0 then L[#L + 1] = { p.x0, p.y0, p.x, p.y, p = p } end end
+  local function rnd(n) seed = (seed * 16807) % 2147483647; return seed % n + 1 end
+  local function vote(h, t)
+    local r, e = {}, 0
+    for _, q in ipairs(L) do local x, y = project(h, q[1], q[2]); local d = (x - q[3]) ^ 2 + (y - q[4]) ^ 2; if d < t * t then r[#r + 1] = q; e = e + d end end
+    return r, e
+  end
+  local sc, hit, err = max(J.opt.w, J.opt.h) / 2, {}, 0
+  if #L >= 6 then
+    for _ = 1, 80 do
+      local a, b, c, d = rnd(#L), rnd(#L), rnd(#L), rnd(#L)
+      if a ~= b and a ~= c and a ~= d and b ~= c and b ~= d and c ~= d then
+        local h = homography({ L[a], L[b], L[c], L[d] }, sc)
+        if h then local r, e = vote(h, tol); if #r > #hit or #r == #hit and e < err then hit, err = r, e end end
+      end
+    end
+  end
+  local h
+  if #hit >= 6 and #hit >= #L * 0.5 then
+    for _ = 1, 3 do local g = homography(hit, sc); if not g then break end; h = g; local r = vote(h, tol); if #r < 6 then break end; hit = r end
+    -- 一方に偏った点だけでは、遠い角の位置が決まらない
+    local x0, y0, x1, y1, X0, Y0, X1, Y1 = 1e9, 1e9, -1e9, -1e9, 1e9, 1e9, -1e9, -1e9
+    for _, p in ipairs(st) do X0, X1, Y0, Y1 = min(X0, p.x0), max(X1, p.x0), min(Y0, p.y0), max(Y1, p.y0) end
+    for _, q in ipairs(hit) do x0, x1, y0, y1 = min(x0, q[1]), max(x1, q[1]), min(y0, q[2]), max(y1, q[2]) end
+    if x1 - x0 < (X1 - X0) * .55 or y1 - y0 < (Y1 - Y0) * .55 then h = nil end
+  end
+  if h then
+    local sum, ok = 0, {}
+    for _, q in ipairs(hit) do sum = sum + q.p.score; ok[q.p] = true end
+    for i, p in ipairs(J.st) do
+      local x, y = project(h, key.p[i][1], key.p[i][2])
+      p.vx, p.vy, p.x, p.y, p.flag, p.score = x - p.x, y - p.y, x, y, 0, sum / #hit
+    end
+    for i, p in ipairs(st) do if not ok[p] then          -- 面と違う動きをした点は、あるはずの位置へ戻して探し直す
+      local x, y = project(h, p.x0, p.y0)
+      p.x, p.y, p.flag, p.vx, p.vy = x, y, 1, x - old[i][1], y - old[i][2]
+    end end
+  else
+    local a, b = {}, {}
+    for i, p in ipairs(st) do if p.flag == 0 then a[#a + 1] = old[i]; b[#b + 1] = { p.x, p.y } end end
+    if #a == 0 then for i, p in ipairs(st) do a[i] = old[i]; b[i] = { p.x, p.y } end end
+    local m = C.motion(a, b, true, true)
+    for _, p in ipairs(J.st) do local x, y = C.map(m, p.x, p.y); p.vx, p.vy, p.x, p.y, p.flag, p.score = x - p.x, y - p.y, x, y, 1, 0 end
+  end
 end
 
 -- 仕事: keys={{f=コマ, p={{x,y},..}},..} (コマの順)。最初の key からは後ろ向きにも追う
@@ -427,14 +557,18 @@ function C.advance(J, fetch)                             -- 1 コマ分進める
   if not J.st then
     J.st = init(J.P, fetch, J.keys[s.key], J.opt); J.f = s.from
     for i, p in ipairs(J.st) do if not p.T.good then J.flat = J.flat or i end end
-  elseif not J.st[1].T then relearn(J.P, fetch, J.st, { true, true, true, true }) end   -- 途中から再開
+    J.plane = plane_init(J, fetch, J.keys[s.key])
+  else                                                   -- 途中から再開
+    if J.plane then if not J.plane.st[1].T then local w = {}; for i = 1, #J.plane.st do w[i] = true end; relearn(J.plane.P, fetch, J.plane.st, w) end
+    elseif not J.st[1].T then relearn(J.P, fetch, J.st, { true, true, true, true }) end
+  end
   J.f = J.f + s.dir
-  C.step(J.P, fetch, J.st, J.f, J.opt)
+  if J.plane then plane_step(J, fetch, J.f, J.keys[s.key]) else C.step(J.P, fetch, J.st, J.f, J.opt) end
   local r = {}
   for i, p in ipairs(J.st) do r[i] = { p.x, p.y, p.score, p.flag } end
   J.out[J.si][abs(J.f - s.from)] = r
   J.done = J.done + 1
-  if J.f == s.to then J.si = J.si + 1; J.st = nil end
+  if J.f == s.to then J.si = J.si + 1; J.st, J.plane = nil, nil end
   return J.si > #J.seg
 end
 
@@ -491,7 +625,16 @@ end
 local function nums(s) local t = {}; for v in s:gmatch("%S+") do t[#t + 1] = tonumber(v) end; return t end
 function C.dump(J)
   local o = { ("J %d %d %d %d"):format(J.si, J.done, J.f or 0, J.flat or 0) }
-  for i, p in ipairs(J.st or {}) do o[#o + 1] = ("S %.17g %.17g %.17g %.17g %d %.17g %.17g %d %.6f %.17g %.17g"):format(p.x, p.y, p.vx, p.vy, p.tf, p.tx, p.ty, p.flag, p.score, p.r, p.s) .. (p.e and (" %.17g %.17g %.17g %.17g"):format(p.e[1], p.e[2], p.e[3], p.e[4]) or "") end
+  local function put(k, st)
+    for _, p in ipairs(st) do
+      local l, e, g = { k }, p.e or {}, p.e0 or {}
+      for i, v in ipairs({ p.x, p.y, p.vx, p.vy, p.tf, p.tx, p.ty, p.flag, p.score, p.r, p.s, p.f0, p.x0, p.y0, p.ar, p.as,
+        e[1] or 9, e[2] or 9, e[3] or 9, e[4] or 9, g[1] or 9, g[2] or 9, g[3] or 9, g[4] or 9 }) do l[i + 1] = ("%.17g"):format(v) end
+      o[#o + 1] = table.concat(l, " ")
+    end
+  end
+  put("S", J.st or {})
+  if J.plane then o[#o + 1] = ("P %.17g %.17g"):format(J.plane.P.fw, J.plane.P.sw); put("F", J.plane.st) end
   for i = 1, #J.seg do for d, r in ipairs(J.out[i]) do
     if not r.line then                                   -- 一度作った行は使い回す (長い動画で遅くならないように)
       local l = { "O", i }
@@ -509,7 +652,14 @@ function C.restore(J, s)
   for l in s:gmatch("[^\n]+") do
     local k, v = l:sub(1, 1), nums(l:sub(2))
     if k == "J" then J.si, J.done, J.f, J.flat = v[1], v[2], v[3], v[4] > 0 and v[4] or nil
-    elseif k == "S" then st[#st + 1] = { x = v[1], y = v[2], vx = v[3], vy = v[4], tf = v[5], tx = v[6], ty = v[7], flag = v[8], score = v[9], r = v[10], s = v[11], e = v[12] and { v[12], v[13], v[14], v[15] } or nil }
+    elseif k == "P" then
+      local opt = {}; for n, q in pairs(J.opt) do opt[n] = q end; opt.inner = false
+      J.plane = { P = C.plan(v[1], v[2]), opt = opt, st = {} }
+    elseif k == "S" or k == "F" then
+      local function four(i) return v[i] ~= 9 and { v[i], v[i + 1], v[i + 2], v[i + 3] } or nil end
+      local to = k == "S" and st or J.plane.st
+      to[#to + 1] = { x = v[1], y = v[2], vx = v[3], vy = v[4], tf = v[5], tx = v[6], ty = v[7], flag = v[8], score = v[9], r = v[10], s = v[11],
+        f0 = v[12], x0 = v[13], y0 = v[14], ar = v[15], as = v[16], e = four(17), e0 = four(21) }
     elseif k == "O" then
       local r = {}
       for i = 2, #v, 4 do r[#r + 1] = { v[i], v[i + 1], v[i + 2], v[i + 3] } end

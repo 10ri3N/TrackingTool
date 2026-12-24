@@ -1,5 +1,5 @@
 @トラッカー
---information:トラッキング v1.2
+--information:トラッキング v1.3
 --label:トラッキング
 --require:2012300
 --select@mode:種類=1,1点（位置）=1,2点（位置・回転・拡大）=2,4点（コーナーピン）=4
@@ -29,7 +29,7 @@
 --group:結果の使い道,true
 --select@out:動画の補正=0,しない=0,手ブレ補正（点を留める）=1
 --track@smooth:平滑化,0,60,0,1
---track@no:トラッカー番号,1,9,1,1
+--track@no:トラッカー番号,0,40,0,1,自動
 --check@show:枠と軌跡を表示,true
 --check@info:数値を表示,false
 --hide@x2:mode==1
@@ -84,11 +84,11 @@ require("trk_host").tracker(obj, { dir = dir, mode = mode, run = run, ref = ref,
   fail = fail, out = out, smooth = smooth, no = no, show = show, info = info })
 
 @トラッキング適用
---information:トラッキング v1.2
+--information:トラッキング v1.3
 --label:トラッキング
 --require:2012300
 --track@lay:動画のレイヤー,1,1000,1,1
---track@no:トラッカー番号,1,9,1,1
+--track@no:トラッカー番号,0,40,0,1,自動
 --select@how:動かし方=0,置いた位置から追従=0,点に吸着=1,コーナーピン=2
 --track@pt:吸着する点,0,4,1,1,点の中心
 --check@pos:位置,true

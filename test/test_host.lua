@@ -14,7 +14,7 @@ local track, saving = {}, false
 local function base(o) for k, v in pairs({ ox = 0, oy = 0, rz = 0, sx = 1, sy = 1, alpha = 1, cx = 0, cy = 0, x = 0, y = 0 }) do o[k] = v end; return o end
 local obj; obj = base({ w = W, h = H, framerate = 30, totalframe = N, totaltime = 3, frame_s = 0, frame = 0, scene_id = 0, effect_layer = 1, screen_w = W, screen_h = H,
   getinfo = function(n) if n == "saving" then return saving elseif n == "clock" then clock = clock + .02; return clock end end,
-  getoption = function(n) if n == "gui" then return true elseif n == "section_num" then return 1 end end,
+  getoption = function(n, a) if n == "gui" then return true elseif n == "section_num" then return 1 elseif n == "script_name" then return STACK and STACK[AT + (a or 0)] or "" end end,
   getvalue = function(a, b, c)
     if V[a] then if b == "再生位置" then return c end; return V[a][b] end
     local k = a:match("^track%.(.+)"); if k then return track[k] end
@@ -26,6 +26,7 @@ local obj; obj = base({ w = W, h = H, framerate = 30, totalframe = N, totaltime 
   pixelshader = function(name, target, res, c)
     shaders[#shaders + 1] = { name, c }
     if name ~= "trk_tile" then return end
+    assert(#c <= 24, "trk_tile は 4 か所まで")            -- 本物のシェーダーの t[4] と同じ上限
     local f = buf.object; if not frames[f] then fh:seek("set", f * W * H); frames[f] = fh:read(W * H) end
     local px, n, k = ffi.cast("const uint8_t*", frames[f]), c[3], c[4]; tile = ffi.new("uint8_t[?]", tw * th * 4)
     local function at(x, y) x = math.max(0, math.min(W - 1.001, x - .5)); y = math.max(0, math.min(H - 1.001, y - .5)); local i, j = floor(x), floor(y); local u, v, o = x - i, y - j, j * W + i
@@ -67,6 +68,59 @@ near((c[5] * ex + c[6] * ey + c[7]) / w, 1, .02, "pin u"); near((c[9] * ex + c[1
 P.out = 1; base(obj); obj.w, obj.h, obj.frame = W, H, 70; host.tracker(obj, P); local px, py = core.map({ x = obj.ox, y = obj.oy, r = obj.rz, s = obj.sx }, truth[70][1][1], truth[70][1][2]); 
 -- 四角は台形にもゆがむので、正解の点から求めた回転・拡大・移動だけを打ち消した位置と比べる
 ex, ey = core.map(core.invert(core.motion(truth[0], truth[70], true, true)), truth[70][1][1], truth[70][1][2]); near(px, ex, 1.5, "stabilize x"); near(py, ey, 1.5, "stabilize y")
+-- 複数のトラッカー: まとめて解析できるか。change=途中で点を動かす、same=番号が全部同じ、two=別のオブジェクトにもある
+local function many(name, change, same, two, conf, auto)
+  P.out, P.mode, P.ref, SLOW, clock, seeks = 0, 1, 0, true, 0, 0
+  local draws, got, notes, checked = 0, nil, 0, {}
+  local function key_of(i) return global[("trk_0_%d_0_%d"):format(two and i > 2 and 5 or 1, same and 1 or i)] end
+  buf.object = 40
+  repeat
+    draws, got, notes = draws + 1, 0, 0
+    for i = 1, 4 do
+      local q = truth[0][i]; local Q = {}; for k, v in pairs(P) do Q[k] = v end; Q.no, Q.conf = same and 1 or auto and 0 or i, conf
+      -- 間に別の効果が挟まっていても、上から順に 1, 2, 3, 4 になること
+      STACK, AT = { "", "他の効果", "トラッカー", "", "トラッカー", "他の効果", "トラッカー", "トラッカー", "" }, ({ 3, 5, 7, 8 })[i]
+      track.x1, track.y1 = q[1] + (change and draws > 2 and i == 2 and .01 or 0), q[2]
+      base(obj); obj.w, obj.h, obj.frame, obj.effect_id, obj.effect_layer = W, H, 40, i, two and i > 2 and 5 or 1
+      shaders = {}; host.tracker(obj, Q); for _, v in ipairs(shaders) do if v[1] == "trk_note" then notes = notes + 1 end end
+      if key_of(i) ~= "" then got = got + 1
+        if not same then
+          local k = key_of(i):match("^%x+")
+          local function text(d) local h = io.open(d .. "cache\\" .. k .. ".trk", "rb"); if not h then return "" end; local t = h:read("*a"); h:close(); return t end
+          if not checked[k] then                         -- 1 つずつ解析した時と、結果が 1 文字も違わないこと
+            checked[k] = true; local keep = global; global = {}; local c, sk = clock, seeks
+            package.loaded.trk_host = nil; local alone = require("trk_host"); package.loaded.trk_host = host; Q.dir = dir .. "solo"
+            for _ = 1, 60 do base(obj); obj.w, obj.h, obj.frame = W, H, 40; alone.tracker(obj, Q); if text(Q.dir) ~= "" then break end end
+            global, clock, seeks = keep, c, sk
+            if #text(dir) < 1000 or text(dir) ~= text(Q.dir) then print("NG  1 つずつの時と結果が違う", i); FAILED = true end
+          end
+        end
+      end
+    end
+    if notes > (two and 2 or 1) then print("NG  知らせが重なる", notes); FAILED = true end
+    assert(buf.object == 40, "元のコマへ戻っていない")
+  until got == 4 or draws >= 60
+  local ok = got == 4 and draws < 30
+  print(("%s %s: %d/4 done, %d draws, %.0f s, %d seeks"):format(ok and "OK " or "NG ", name, got, draws, clock, seeks)); if not ok then FAILED = true end
+  local h = io.open(dir .. "cache\\pending"); if h then local left = h:read("*a"); h:close(); if #left > 0 and ok then print("NG  途中経過が残った", left); FAILED = true end end
+  if auto and ok then                                    -- 適用側の自動: レイヤー 2, 3, 4, 5, 6 → 番号 1, 2, 3, 4, 1
+    for l = 2, 6 do
+      base(obj); obj.w, obj.h, obj.effect_layer, obj.frame = 200, 100, l, 70
+      host.apply(obj, { dir = dir, lay = 1, no = 0, how = 1, pt = 1, pos = true, rot = true, zoom = true, head = false, hide = false })
+      local ax, ay = obj.ox, obj.oy; base(obj); obj.w, obj.h, obj.effect_layer, obj.frame = 200, 100, l, 70
+      host.apply(obj, { dir = dir, lay = 1, no = (l - 2) % 4 + 1, how = 1, pt = 1, pos = true, rot = true, zoom = true, head = false, hide = false })
+      if ax ~= obj.ox or ay ~= obj.oy or ax == 0 then print("NG  適用側の自動", l); FAILED = true end
+    end
+    print("OK  auto number")
+  end
+  STACK = nil
+  obj.effect_id, obj.effect_layer, P.mode, SLOW, track.x1, track.y1 = nil, 1, 4, false, nil, nil
+end
+many("4 trackers", false, false, false, 73)
+many("4 trackers, one moved", true, false, false, 72)
+many("4 trackers, same number", false, true, false, 71)
+many("2 objects", false, false, true, 70)
+many("auto numbers", false, false, false, 69, true)
 P.out = 0; SLOW = true; clock, seeks = 0, 0; P.conf = 74; check("heavy video", truth[0], 0, 1.5); print(("%s heavy video: %.0f s, %d seeks"):format(seeks < 30 and "OK " or "NG ", clock, seeks)); if seeks >= 30 then FAILED = true end; SLOW = false; P.conf = 75
 saving = true; check("corners from last frame (export)", truth[89], 89, 1.5)
 if FAILED then error("NG") end

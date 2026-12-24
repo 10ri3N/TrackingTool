@@ -17,9 +17,11 @@ int GetMenuStringW(void*, uint32_t, wchar_t*, int, uint32_t);
 int WideCharToMultiByte(unsigned int, uint32_t, const wchar_t*, int, char*, int, const char*, int*);
 int PostMessageW(void*, uint32_t, uintptr_t, intptr_t);
 ]])
+pcall(ffi.cdef, [[ typedef struct { uint32_t size, time; } TRK_INPUT; int GetLastInputInfo(TRK_INPUT*); ]])
+pcall(ffi.cdef, [[ void* GetForegroundWindow(void); ]])
 local k32, u32 = ffi.load("kernel32"), ffi.load("user32")
 local H = { log = {} }
-local results, jobs = {}, {}
+local results, jobs = {}, {}                             -- jobs[キー] = 解析の途中。複数のトラッカーの分が並ぶ
 local EFF = "トラッカー@トラッキング"
 local SRC, POS, SPD = "動画ファイル", "再生位置", "再生速度"
 
@@ -204,14 +206,15 @@ local function source_time(obj)
   return function(t) return v0 + t * sp end
 end
 
-local function reader(obj, file, S, chan)                -- core が使う fetch を作る
-  local W, Ht, now = obj.w, obj.h, nil
+local function reader(obj, file, S, chan, at)            -- core が使う fetch を作る。at.now=今読んであるコマ (一緒に進める仕事で共有)
+  local W, Ht = obj.w, obj.h
   local cw = ({ { 0.2126, 0.7152, 0.0722 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, 0 } })[chan + 1]
-  return function(f, tiles, h, k)
-    if now ~= f then
+  local function read(f, tiles, h, k)
+    if at.now ~= f then
+      at.now = nil
       obj.load("movie", file, S(f / obj.framerate))
       if obj.w ~= W or obj.h ~= Ht then error("動画の大きさが違います。トラッカーを動画のすぐ下 (他の効果より上) に置いてください", 0) end
-      now = f
+      at.now = f
     end
     local n, c = 2 * h + 1, #tiles
     local cb = { W, Ht, n, k, cw[1], cw[2], cw[3], chan == 4 and 1 or 0 }
@@ -230,6 +233,15 @@ local function reader(obj, file, S, chan)                -- core が使う fetch
         for x = 0, n - 1 do a[o] = (px[q] + px[q + 1] / 255) / 255; o = o + 1; q = q + 4 end
       end
       out[t + 1] = a
+    end
+    return out
+  end
+  return function(f, tiles, h, k)                        -- trk_tile が一度に扱えるのは 4 か所まで
+    if #tiles <= 4 then return read(f, tiles, h, k) end
+    local out = {}
+    for a = 1, #tiles, 4 do
+      local part = {}; for i = a, min(#tiles, a + 3) do part[#part + 1] = tiles[i] end
+      for _, v in ipairs(read(f, part, h, k)) do out[#out + 1] = v end
     end
     return out
   end
@@ -262,7 +274,7 @@ local function gather(obj, P)
   return keys, n, ref
 end
 
-local function slot(scene, layer, start, no) return ("trk_%d_%d_%d_%d"):format(scene or 0, layer, start, no) end
+local function slot(scene, layer, start, no) return ("trk_%d_%d_%d_%s"):format(scene or 0, layer, start, no) end
 local function load_result(dir, key, np)
   if results[key] then return results[key] end
   local s = readall(dir .. "cache\\" .. key .. ".trk")
@@ -287,53 +299,115 @@ local function save_result(dir, key, R, n)
   return writeall(dir .. "cache\\" .. key .. ".trk", table.concat(o, "\n"))
 end
 
--- 解析を進める。終わっていれば結果、途中なら nil と進み具合
-local function analyze(obj, P, key, keys, n, file, S)
+-- 時刻 since より後に、本体が操作されたか (本体が前面にある間のマウスとキー)
+local input, owner = ffi.new("TRK_INPUT", 8), ffi.new("uint32_t[1]")
+local function touched(since)
+  if u32.GetLastInputInfo(ffi.cast("void*", input)) == 0 or (input.time - since) % 4294967296 >= 2147483648 then return false end
+  owner[0] = 0; u32.GetWindowThreadProcessId(u32.GetForegroundWindow(), owner)
+  return owner[0] == k32.GetCurrentProcessId()
+end
+
+-- ---- 解析の順番。複数のトラッカーがあっても、1 回の描画で進めるのは 1 つのオブジェクトの分だけ。
+-- 同じオブジェクトのトラッカーは、同じコマを読んだついでにまとめて進める
+local turn, seen, ran, told, owner_key = 0, {}, false, {}, {}
+local function new_draw(who)                             -- 同じトラッカーがまた来たら、次の描画に入っている
+  if seen[who] then turn, seen, ran, told = turn + 1, {}, false, {} end
+  seen[who] = true
+end
+local function part_of(dir, key) return dir .. "cache\\" .. key .. ".part" end
+-- 途中経過を残しているキーの一覧 (cache\pending)。古い物は消して、ファイルが溜まらないようにする
+local function remember(dir, key, drop)
+  local list, out = readall(dir .. "cache\\pending") or "", {}
+  for k in list:gmatch("%x+") do if #k == 16 and k ~= key and k ~= drop then out[#out + 1] = k end end
+  if key then out[#out + 1] = key end
+  while #out > 20 do local k = table.remove(out, 1); if not jobs[k] then k32.DeleteFileW(wide(part_of(dir, k))) end end
+  if drop then k32.DeleteFileW(wide(part_of(dir, drop))) end
+  return writeall(dir .. "cache\\pending", table.concat(out, "\n"))
+end
+local function next_frame(J)
+  local s = J.seg[J.si]
+  return s and (J.st and J.f or s.from) + s.dir
+end
+
+-- 解析を進める。終わっていれば結果、途中なら nil と進み具合と件数
+local function analyze(obj, P, key, keys, n, file, S, who, base)
+  new_draw(who)
+  local old = owner_key[who]
+  owner_key[who] = key
+  if old and old ~= key and jobs[old] then               -- 設定が変わった。前の途中経過は、他に使うトラッカーが無ければ捨てる
+    local used = false
+    for _, k in pairs(owner_key) do if k == old then used = true end end
+    if not used then jobs[old] = nil; remember(P.dir, nil, old) end
+  end
   local R = load_result(P.dir, key)
   if R then return R end
-  local opt = { conf = P.conf / 100, adapt = P.adapt, fail = P.fail, inner = P.inner, w = obj.w, h = obj.h }
-  local part, saving = P.dir .. "cache\\" .. key .. ".part", obj.getinfo("saving")
+  local saving = obj.getinfo("saving")
   local J = jobs[key]
   if not J then
+    local opt = { conf = P.conf / 100, adapt = P.adapt, fail = P.fail, inner = P.inner, w = obj.w, h = obj.h }
     J = core.job(n, keys, P.fw, P.sw, opt)
-    local s = readall(part)
+    local s = readall(part_of(P.dir, key))
     if not (s and core.restore(J, s)) then
       J = core.job(n, keys, P.fw, P.sw, opt)
-      -- 点をドラッグしている間は解析を始めない (同じ設定で 2 回目に描かれた時から始める)
       k32.CreateDirectoryW(wide(P.dir .. "cache"), nil)
-      local old = readall(P.dir .. "cache\\pending")
-      if old and old ~= key and old:find("^%x+$") then k32.DeleteFileW(wide(P.dir .. "cache\\" .. old .. ".part")) end
-      if not writeall(part, core.dump(J)) then return nil, 0, "解析結果を保存できません: " .. P.dir .. "cache" end
-      writeall(P.dir .. "cache\\pending", key)
-      if not saving then jobs = { [key] = J }; refresh(); return nil, 0 end
+      if not writeall(part_of(P.dir, key), core.dump(J)) then return nil, 0, "解析結果を保存できません: " .. P.dir .. "cache" end
     end
-    jobs = { [key] = J }
+    remember(P.dir, key)
+    J.key, J.base, J.chan, J.born = key, base, P.chan, turn
+    jobs[key] = J
   end
+  J.seen = turn
+  for k, q in pairs(jobs) do if turn - q.seen > 50 then jobs[k] = nil end end   -- 消されたトラッカーの分 (途中経過はファイルに残る)
+  -- 点をドラッグしている間は解析を始めない (同じ設定で 2 回目に描かれた時から始める)
+  if not saving and (ran or J.born == turn) then
+    if not ran then refresh() end
+    return nil, J.done / max(1, J.total), nil, 1
+  end
+  ran = true
+  local team = { J }                                     -- 一緒に進める仕事: 同じオブジェクトで、今も使われているもの
+  for _, q in pairs(jobs) do if q ~= J and q.base == base and q.born < turn and q.seen >= turn - 1 then team[#team + 1] = q end end
   -- 画像の一時保存は合計 約120MB (4K で 1 枚) までなので、元の映像は保存せず、後で動画から読み直す
-  local t0, fin = obj.getinfo("clock"), false
+  local t0 = obj.getinfo("clock")
   if drawing then k32.SetEvent(drawing) end
   local ok, err = pcall(function()
-    local fetch = reader(obj, file, S, P.chan)
+    local at, left = {}, 0
+    for _, q in ipairs(team) do q.fetch = reader(obj, file, S, q.chan, at); if next_frame(q) then left = left + 1 else q.fin = true end end
+    local function step()                                -- 一番遅れている仕事を進め、次に同じコマを読む仕事も一緒に進める
+      local lead
+      for _, q in ipairs(team) do if not q.fin and (not lead or q.done < lead.done) then lead = q end end
+      local f = next_frame(lead)
+      for _, q in ipairs(team) do
+        if not q.fin and next_frame(q) == f then q.fin = core.advance(q, q.fetch); q.moved = true; if q.fin then left = left - 1 end end
+      end
+    end
     -- 最初の 1 コマには、離れた位置へ飛ぶ時間が含まれる (4K では 1 秒近い)。それで切り上げると 1 コマごとに
-    -- 飛び直すことになるので、飛ぶのに掛かった時間と同じくらいは続けて進める
-    fin = core.advance(J, fetch)
+    -- 飛び直すことになるので、飛んだ時間が長いほど、続けて多く進める (最長 3 秒)。操作されたら 0.3 秒で切り上げる
+    local tick = k32.GetTickCount()
+    if left > 0 then step() end
     local t1 = obj.getinfo("clock")
-    local stop = max(t0 + 0.3, t1 + min(1.2, t1 - t0 > 0.1 and t1 - t0 or 0))
-    while not fin and (saving or obj.getinfo("clock") < stop) do fin = core.advance(J, fetch) end
+    local short, long = t0 + 0.3, t1 + max(0.3, min(3, (t1 - t0) * 4))
+    while left > 0 do
+      local t = obj.getinfo("clock")
+      if saving then if J.fin then break end
+      elseif t >= long or t >= short and touched(tick) then break end
+      step()
+    end
   end)
   obj.load("movie", file, S(obj.frame / obj.framerate))
   if drawing then k32.ResetEvent(drawing) end
-  if not ok then jobs = {}; return nil, 0, tostring(err) end
-  if fin then
-    R = core.finish(J)
-    results[key] = R; jobs = {}
-    save_result(P.dir, key, R, n); k32.DeleteFileW(wide(part))
-    refresh()                                            -- 先に描かれた他のオブジェクトや、書き出し後の画面にも反映させる
-    return R
+  if not ok then for _, q in ipairs(team) do jobs[q.key] = nil end; return nil, 0, tostring(err) end
+  local sum = 0
+  for _, q in ipairs(team) do
+    q.fetch = nil
+    sum = sum + q.done / max(1, q.total)
+    if q.fin then
+      local r = core.finish(q)
+      results[q.key] = r; jobs[q.key] = nil
+      save_result(P.dir, q.key, r, q.n); remember(P.dir, nil, q.key)
+    elseif q.moved then writeall(part_of(P.dir, q.key), core.dump(q)); q.moved = nil end
   end
-  writeall(part, core.dump(J))
-  refresh()
-  return nil, J.done / max(1, J.total)
+  refresh()                                              -- 続きを進める。終わった時は、先に描かれた物や書き出し後の画面にも反映させる
+  return results[key], sum / #team, nil, #team
 end
 
 local COLOR = { 0xffd040, 0x40d0ff, 0xff70c0, 0x80ff70 }
@@ -343,25 +417,42 @@ local function box(obj, x, y, s, col, r, z)
   obj.setanchor({ x - c + d, y - d - c, x + c + d, y + d - c, x + c - d, y + d + c, x - c - d, y - d + c }, 4, "loop", "color", col)
 end
 
+-- 番号が「自動」のトラッカーは、同じオブジェクトの中で上から何番目かを番号にする。戻り値は番号と、トラッカーの数
+-- 無効にしたトラッカーも数える (一時的に切っても、他の番号がずれないように)
+local function numbering(obj, no)
+  local me, above, below = obj.getoption("script_name"), 0, 0
+  if me and me ~= "" then
+    for k = 1, 60 do                                     -- スクリプト以外の効果は空の名前になるので、途中で打ち切らない
+      if obj.getoption("script_name", -k) == me then above = above + 1 end
+      if obj.getoption("script_name", k) == me then below = below + 1 end
+    end
+  end
+  return no > 0 and no or above + 1, above + below + 1
+end
+
 function H.tracker(obj, P)
   local file = obj.getvalue(SRC, "ファイル")
   if not file or file == "" then return note(obj, "トラッカーは動画ファイルのオブジェクトに直接かけてください") end
   local keys, n, ref = gather(obj, P)
   local S = source_time(obj)
+  local no, total = numbering(obj, P.no)
+  global[slot(obj.scene_id, obj.effect_layer, obj.frame_s, "n")] = total
   local f = max(0, min(n - 1, obj.frame))
   local gui = not obj.getinfo("saving") and obj.getoption("gui")
-  local R, prog, err, key
+  local R, prog, err, key, count
+  local base = slot(obj.scene_id, obj.effect_layer, obj.frame_s, 0)
   if P.run then
     local sz = size_of(file)
     if not sz then return note(obj, "素材の動画が見つかりません") end
-    local id = { "v3", file, sz, obj.w, obj.h, ("%.6f"):format(obj.framerate), n, P.fw, P.sw, P.chan, P.adapt, P.conf, P.fail, tostring(P.inner) }
+    local id = { "v4", file, sz, obj.w, obj.h, ("%.6f"):format(obj.framerate), n, P.fw, P.sw, P.chan, P.adapt, P.conf, P.fail, tostring(P.inner) }
     for i = 0, 8 do id[#id + 1] = ("%.5f"):format(S((n - 1) * i / 8 / obj.framerate)) end
     for _, k in ipairs(keys) do id[#id + 1] = k.f; for _, q in ipairs(k.p) do id[#id + 1] = ("%.3f,%.3f"):format(q[1], q[2]) end end
     key = hash(table.concat(id, "|"))
-    R, prog, err = analyze(obj, P, key, keys, n, file, S)
+    -- 番号が同じトラッカーが並んでいても取り違えないよう、効果ごとに見分ける
+    R, prog, err, count = analyze(obj, P, key, keys, n, file, S, base .. "/" .. no .. "/" .. tostring(obj.effect_id), base)
     H.key = key
   end
-  global[slot(obj.scene_id, obj.effect_layer, obj.frame_s, P.no)] = R and ("%s %d %d %d"):format(key, n, ref, P.smooth) or ""
+  global[slot(obj.scene_id, obj.effect_layer, obj.frame_s, no)] = R and ("%s %d %d %d"):format(key, n, ref, P.smooth) or ""
 
   local m                                                -- 手ブレ補正の動き: 基準のコマの位置に点を留める
   if R and P.out == 1 then
@@ -399,7 +490,11 @@ function H.tracker(obj, P)
   end
 
   if err then return note(obj, "解析できません: " .. err) end
-  if P.run and not R then return note(obj, ("トラッキング解析中… %d%%"):format(floor(prog * 100))) end
+  if P.run and not R then
+    if told[base] then return end                        -- 知らせは、1 つの映像に 1 つだけ
+    told[base] = true
+    return note(obj, ("トラッキング解析中… %d%%"):format(floor(prog * 100)) .. (count > 1 and ("（%d 件まとめて）"):format(count) or ""))
+  end
   if m then
     local x, y = core.map(m, 0, 0)
     obj.ox, obj.oy, obj.rz = obj.ox + x, obj.oy + y, obj.rz + m.r
@@ -417,9 +512,13 @@ function H.apply(obj, P)
   local function miss(t) if gui then note(obj, t) end end
   if P.lay == obj.effect_layer or not obj.getvalue(L) then return miss("レイヤー" .. P.lay .. "に動画がありません") end
   local start = tonumber(obj.getvalue(L .. ".frame_s")) or 0
-  local info = global[slot(obj.scene_id, P.lay, start, P.no)]
+  local no = P.no
+  if no < 1 then                                         -- 自動: 動画に近いレイヤーから順に 1, 2, 3…。数が足りなければ 1 に戻る
+    no = (abs(obj.effect_layer - P.lay) - 1) % max(1, tonumber(global[slot(obj.scene_id, P.lay, start, "n")]) or 1) + 1
+  end
+  local info = global[slot(obj.scene_id, P.lay, start, no)]
   local key, n, ref, smooth = tostring(info or ""):match("^(%x+) (%d+) (%d+) (%d+)$")
-  if not key then return miss("レイヤー" .. P.lay .. "のトラッカーで「解析」をオンにしてください") end
+  if not key then return miss("レイヤー" .. P.lay .. "のトラッカー" .. no .. "で「解析」をオンにしてください") end
   n, ref, smooth = tonumber(n), tonumber(ref), tonumber(smooth)
   local R = load_result(P.dir, key)
   if not R then return end
