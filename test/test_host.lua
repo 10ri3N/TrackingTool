@@ -37,7 +37,10 @@ local obj; obj = base({ w = W, h = H, framerate = 30, totalframe = N, totaltime 
       local v = (at(X - .5, Y - .5) + at(X + .5, Y - .5) + at(X - .5, Y + .5) + at(X + .5, Y + .5)) / 4; local o = (y * tw + x) * 4
       tile[o] = floor(v); tile[o + 1] = floor((v - floor(v)) * 255 + .5)
     end end
-  end, getpixeldata = function() return tile, tw, th end })
+  end,
+  -- 本体の画素データは Lua の片付けで消える。受け取った側が持ち続けていないと、読む途中で中身が変わる
+  getpixeldata = function() local d = ffi.gc(tile, function(p) ffi.fill(p, ffi.sizeof(p), 0xAA); DROPPED = (DROPPED or 0) + 1 end); tile = nil; ARM = true; return d, tw, th end })
+do local new = ffi.new; ffi.new = function(...) if ARM then ARM = false; collectgarbage(); collectgarbage() end; return new(...) end end
 local host = require("trk_host"); local core = require("trk_core")
 local dir = T:gsub("/", "\\") .. "mock\\"
 local P = { dir = dir, mode = 4, run = true, ref = 0, fw = 50, sw = 140, chan = 0, inner = true, adapt = 1, conf = 75, fail = 2, out = 0, smooth = 0, no = 1, show = true, info = false }

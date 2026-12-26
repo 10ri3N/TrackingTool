@@ -206,6 +206,7 @@ local function source_time(obj)
   return function(t) return v0 + t * sp end
 end
 
+local held                                               -- 読んでいる画素データ。持っていないと Lua の片付けで消え、本体ごと落ちる
 local function reader(obj, file, S, chan, at)            -- core が使う fetch を作る。at.now=今読んであるコマ (一緒に進める仕事で共有)
   local W, Ht = obj.w, obj.h
   local cw = ({ { 0.2126, 0.7152, 0.0722 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, 0 } })[chan + 1]
@@ -224,7 +225,8 @@ local function reader(obj, file, S, chan, at)            -- core が使う fetch
     end
     obj.clearbuffer("cache:trk_t", n * c, n)
     obj.pixelshader("trk_tile", "cache:trk_t", "object", cb, "copy", "clamp")
-    local px = ffi.cast("const uint8_t*", (obj.getpixeldata("cache:trk_t", "rgba")))
+    held = obj.getpixeldata("cache:trk_t", "rgba")
+    local px = ffi.cast("const uint8_t*", held)
     local out = {}
     for t = 0, c - 1 do
       local a, o = ffi.new("float[?]", n * n), 0
@@ -234,6 +236,7 @@ local function reader(obj, file, S, chan, at)            -- core が使う fetch
       end
       out[t + 1] = a
     end
+    held = nil
     return out
   end
   return function(f, tiles, h, k)                        -- trk_tile が一度に扱えるのは 16 か所、横 16384 画素まで
